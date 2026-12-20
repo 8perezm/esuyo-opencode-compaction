@@ -177,3 +177,44 @@ test("a session level with no reported model limit is not capped to the fallback
   assert.equal(result.window, 400_000)
   assert.equal(result.source, "session")
 })
+
+test("a model level applies when there is no session level", () => {
+  const result = thresholdFor(DEFAULT_CONFIG, { context: 1_000_000 }, null, 400_000)
+  assert.equal(result.threshold, 400_000)
+  assert.equal(result.window, 1_000_000)
+  assert.equal(result.source, "modelLevel")
+})
+
+test("precedence is session over model over the global default", () => {
+  const sessionWins = thresholdFor(DEFAULT_CONFIG, { context: 1_000_000 }, 100_000, 400_000)
+  assert.equal(sessionWins.threshold, 100_000)
+  assert.equal(sessionWins.source, "session")
+
+  const modelWins = thresholdFor(
+    { ...DEFAULT_CONFIG, triggerTokens: 200_000 },
+    { context: 1_000_000 },
+    null,
+    400_000,
+  )
+  assert.equal(modelWins.threshold, 400_000)
+  assert.equal(modelWins.source, "modelLevel")
+
+  const globalOnly = thresholdFor(
+    { ...DEFAULT_CONFIG, triggerTokens: 200_000 },
+    { context: 1_000_000 },
+    null,
+    null,
+  )
+  assert.equal(globalOnly.threshold, 200_000)
+  assert.equal(globalOnly.source, "triggerTokens")
+})
+
+test("a model level is capped only to the model's reported limit", () => {
+  const capped = thresholdFor(DEFAULT_CONFIG, { context: 256_000 }, null, 400_000)
+  assert.equal(capped.threshold, 256_000)
+  assert.equal(capped.source, "modelLevel")
+
+  const uncapped = thresholdFor(DEFAULT_CONFIG, undefined, null, 400_000)
+  assert.equal(uncapped.threshold, 400_000)
+  assert.equal(uncapped.source, "modelLevel")
+})

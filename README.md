@@ -3,7 +3,10 @@
 An OpenCode V2 plugin that compacts a session **before** it reaches the model's
 context limit, with a config file in `~/.config/opencode` and a per-session
 slash command to turn it off or set its own compaction level — for example
-`/compaction 400k` compacts that one session at 400,000 tokens.
+`/compaction 400k` compacts that one session at 400,000 tokens, while
+`/compaction model 400k` sets that level for every session on the current
+model. Precedence is session level, then model level, then the config
+defaults.
 
 The default is fixed: **a 256k reference window minus 15%**, so compaction
 starts at **217,600 tokens** (85% full) on **every model**, regardless of the
@@ -69,22 +72,31 @@ optional. Any file named by `$XDG_CONFIG_HOME/opencode` is also supported.
 | `/compaction 400k` | Compact this session at 400k tokens (`400000`, `1.5m` work too). Also turns it on |
 | `/compaction level 400k` | Same as above (`set` / `trigger` / `level=400k` work too) |
 | `/compaction level clear` | Remove only the session level, keeping the on/off choice |
-| `/compaction reset` | Remove the session override and use the global default |
+| `/compaction model 400k` | Compact **every** session on the current model at 400k tokens. Also turns this session on |
+| `/compaction model clear` | Remove the current model's level for all sessions |
+| `/compaction reset` | Remove the session override **and** the current model's level |
 | `/compaction reload` | Reread the config file |
 | `/compaction help` | Show command help |
 
-Compaction is **on by default**. Session overrides — both on/off and the level
-— are stored in OpenCode's plugin storage, so they survive a server restart
-(stop/start/restart) until you reset them. Turning a session off and back on
-keeps its level; `/compaction reset` removes the level and the on/off choice
-together.
+Compaction is **on by default**. Session overrides (on/off and the session
+level) and model levels are stored in OpenCode's plugin storage, so they
+survive a server restart (stop/start/restart) until you clear them. Turning a
+session off and back on keeps its level. A model level is keyed by
+provider/model, applies to every session using that model (including
+subagents), follows the session when its model is switched, and is not
+removed when a session is deleted — only `model clear` and `reset` remove it.
 
-A session level is an exact token count for that session only. `400k` means
-400,000 — `k` is 1,000 and `m` is 1,000,000, the same convention as the 256k
-default below. It is not capped to the fixed 256k reference window, so
+A session or model level is an exact token count. `400k` means 400,000 —
+`k` is 1,000 and `m` is 1,000,000, the same convention as the 256k default
+below. It is not capped to the fixed 256k reference window, so
 `/compaction 400k` on a 1M-context model really compacts at 400k. It is capped
 only to the model's own reported limit when the model reports one; a level
 above that real limit could never fire in time, and status shows the cap.
+
+Setting a model level also turns **this** session on (like setting a session
+level does); other sessions keep their own on/off choice, so a model level
+only changes the trigger where compaction is enabled. Status shows all active
+levels and notes when a session level overrides the model level.
 
 Feedback is shown as a TUI toast. It does not add a message to the
 conversation, so checking status or turning it off costs no context.
@@ -116,18 +128,22 @@ conversation, so checking status or turning it off costs no context.
 | `contextWindow` | `256000` | Fixed reference window for every model. Set `null` to use the model's reported limit |
 | `fallbackContextWindow` | `256000` | Window used when the model reports none |
 
-The token fields (`reserveTokens`, `triggerTokens`, `contextWindow`,
-`fallbackContextWindow`) accept human-readable strings too — `"400k"`,
-`"1.5m"` — in addition to plain numbers. A per-session level set with
-`/compaction 400k` takes precedence over all of these for that session.
 | `debounceMs` | `2000` | Minimum gap between context checks for one session |
 | `notify` | `false` | Show a toast when Compaction requests a compaction |
 | `debug` | `false` | Log measurements to the OpenCode server log |
 
+The token fields (`reserveTokens`, `triggerTokens`, `contextWindow`,
+`fallbackContextWindow`) accept human-readable strings too — `"400k"`,
+`"1.5m"` — in addition to plain numbers. Runtime levels take precedence over
+all of them: session level first, then the model level, then this file.
+
 ### How the trigger is calculated
 
 0. Use the session level when one is set (`/compaction 400k`). It is an exact
-   trigger for that session and beats every setting below.
+   trigger for that session and beats everything below.
+0. Otherwise use the model level when one is set for the session's current
+   model (`/compaction model 400k`). It is also an exact trigger, shared by
+   every session on that model.
 1. Use `triggerTokens` when it is set.
 2. Otherwise, use `contextWindow` if set. It defaults to **256000**, so every
    model uses the same trigger. Set it to `null` to use the model's reported
@@ -220,11 +236,12 @@ Manual `/compact` and plugin-requested compaction still work with `auto:
 false`, but the provider-overflow recovery is lost. In that setup,
 `/compaction off` means no automatic compaction at all for that session.
 
-> Compaction cannot change the built-in threshold per session.
-> `/compaction off` — and `/compaction 400k` — only change this plugin's
-> trigger. A session level above the built-in trigger point (85% by default)
-> will be pre-empted by the built-in compaction; lower the built-in `buffer`
-> as shown above if you want levels above it to be the ones that fire.
+> Compaction cannot change the built-in threshold per session or per model.
+> `/compaction off` — and `/compaction 400k` / `/compaction model 400k` —
+> only change this plugin's trigger. A session or model level above the
+> built-in trigger point (85% by default) will be pre-empted by the built-in
+> compaction; lower the built-in `buffer` as shown above if you want levels
+> above it to be the ones that fire.
 
 ## Notes and limitations
 
@@ -240,7 +257,12 @@ false`, but the provider-overflow recovery is lost. In that setup,
 - A session level (`/compaction 400k`) is an absolute token count: it follows
   the session across model switches and server restarts, capped only to the
   current model's reported limit. `/compaction level clear` removes just the
-  level; `/compaction reset` removes it and the on/off choice.
+  level; `/compaction reset` removes it, the on/off choice, and the current
+  model's level.
+- A model level (`/compaction model 400k`) is the middle tier: it applies to
+  every session on that provider/model across restarts, is overridden by any
+  session level, and is removed by `/compaction model clear` (or `reset`).
+  Deleting a session does not remove it.
 - Status and toggle feedback is delivered through an RPC event and shown as a
   TUI toast. Clients other than the TUI still get the command behavior, and
   the status is available through the plugin RPC (`esuyo.compaction`).

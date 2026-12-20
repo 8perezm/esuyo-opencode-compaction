@@ -44,10 +44,13 @@ export const CompactionRpc = Rpc.define({
               "help",
               "level",
               "clear-level",
+              "model-level",
+              "clear-model-level",
             ],
           },
-          // Required in practice for action "level": a token amount such
-          // as "400k", "1.5m", or 400000.
+          // Required in practice for actions "level" and "model-level":
+          // a token amount such as "400k", "1.5m", or 400000. Model levels
+          // apply to the calling session's current model.
           level: { type: ["string", "number"] },
         },
         required: ["sessionID", "action"],

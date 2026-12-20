@@ -45,6 +45,29 @@ test("level with no amount shows status, and level clear removes only the level"
   assert.deepEqual(parseCommandAction("clear-level"), { kind: "clear-level" })
 })
 
+test("model prefixes set and clear the current model's level", () => {
+  assert.deepEqual(parseCommandAction("model 400k"), {
+    kind: "model-level",
+    tokens: 400_000,
+  })
+  assert.deepEqual(parseCommandAction("MODEL 1.5m"), {
+    kind: "model-level",
+    tokens: 1_500_000,
+  })
+  assert.deepEqual(parseCommandAction("model=400k"), {
+    kind: "model-level",
+    tokens: 400_000,
+  })
+  assert.deepEqual(parseCommandAction("model clear"), { kind: "clear-model-level" })
+  assert.deepEqual(parseCommandAction("model off"), { kind: "clear-model-level" })
+  assert.deepEqual(parseCommandAction("clear-model-level"), { kind: "clear-model-level" })
+  assert.deepEqual(parseCommandAction("model"), { kind: "status" })
+  assert.deepEqual(parseCommandAction("model bogus"), {
+    kind: "invalid-level",
+    value: "bogus",
+  })
+})
+
 test("a bad level amount is reported as invalid, not unknown", () => {
   assert.deepEqual(parseCommandAction("level bogus"), {
     kind: "invalid-level",

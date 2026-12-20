@@ -48,7 +48,13 @@ export interface EffectiveThreshold {
   readonly window: number
   readonly reserve: number
   readonly threshold: number
-  readonly source: "triggerTokens" | "contextWindow" | "model" | "fallback" | "session"
+  readonly source:
+    | "triggerTokens"
+    | "contextWindow"
+    | "model"
+    | "fallback"
+    | "session"
+    | "modelLevel"
 }
 
 /**
@@ -272,10 +278,14 @@ function inputWindow(limit: ModelLimit | undefined): number {
  * With the default config a 256k model triggers at 217,600 tokens
  * (256,000 - 15%). A model that reports no window uses the 256k fallback.
  *
- * A per-session level (`sessionTriggerTokens`, set with `/compaction 400k`)
- * is an exact trigger for that one session. It is deliberately not capped
- * to the fixed reference window — asking for 400k on a 1M model must compact
- * at 400k, not at the 256k reference — but it is capped to the model's own
+ * Precedence, highest first: a per-session level (`sessionTriggerTokens`,
+ * set with `/compaction 400k`), then a per-model level
+ * (`modelTriggerTokens`, set with `/compaction model 400k`, shared by every
+ * session on that model), then the global config below.
+ *
+ * Either level is an exact trigger. It is deliberately not capped to the
+ * fixed reference window — asking for 400k on a 1M model must compact at
+ * 400k, not at the 256k reference — but it is capped to the model's own
  * reported limit when the model reports one, because a level above the real
  * limit could never fire in time.
  */
@@ -290,6 +300,7 @@ export function thresholdFor(
   >,
   limit?: ModelLimit,
   sessionTriggerTokens?: number | null,
+  modelTriggerTokens?: number | null,
 ): EffectiveThreshold {
   const reported = inputWindow(limit)
   const window =
@@ -301,19 +312,20 @@ export function thresholdFor(
         ? "model"
         : "fallback"
 
-  const sessionLevel =
-    sessionTriggerTokens != null && Number.isFinite(sessionTriggerTokens) && sessionTriggerTokens > 0
-      ? Math.round(sessionTriggerTokens)
-      : null
-  if (sessionLevel !== null) {
+  const level = (value: number | null | undefined): number | null =>
+    value != null && Number.isFinite(value) && value > 0 ? Math.round(value) : null
+  const sessionLevel = level(sessionTriggerTokens)
+  const modelLevel = level(modelTriggerTokens)
+  const exactLevel = sessionLevel ?? modelLevel
+  if (exactLevel !== null) {
     const threshold =
-      reported > 0 ? Math.max(1, Math.min(sessionLevel, reported)) : sessionLevel
+      reported > 0 ? Math.max(1, Math.min(exactLevel, reported)) : exactLevel
     const effectiveWindow = reported > 0 ? reported : Math.max(window, threshold)
     return {
       window: effectiveWindow,
       reserve: Math.max(0, effectiveWindow - threshold),
       threshold,
-      source: "session",
+      source: sessionLevel !== null ? "session" : "modelLevel",
     }
   }
 

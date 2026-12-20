@@ -19,6 +19,7 @@ import { CompactionRpc } from "./rpc"
 const LOG_PREFIX = "[compaction]"
 const COMMAND_NAME = "compaction"
 const STORAGE_PREFIX = "session/"
+const MODEL_STORAGE_PREFIX = "model/"
 const REQUEST_TIMEOUT_MS = 120_000
 const SUCCESS_COOLDOWN_MS = 3_000
 const FAILURE_COOLDOWN_MS = 60_000
@@ -51,6 +52,7 @@ interface Inspection {
   readonly threshold: EffectiveThreshold
   readonly compaction: CompactionState
   readonly sessionTriggerTokens: number | null
+  readonly modelTriggerTokens: number | null
 }
 
 export interface Compaction {
@@ -79,8 +81,10 @@ export type CompactionAction =
         | "reload"
         | "help"
         | "clear-level"
+        | "clear-model-level"
     }
   | { readonly kind: "level"; readonly tokens: number }
+  | { readonly kind: "model-level"; readonly tokens: number }
   | { readonly kind: "invalid-level"; readonly value: string }
   | { readonly kind: "unknown"; readonly value: string }
 
@@ -90,6 +94,15 @@ export function parseCommandAction(text: string): CompactionAction {
   const parts = text.trim().split(/\s+/).filter(Boolean)
   const firstRaw = parts[0] ?? ""
   const value = firstRaw.toLowerCase()
+
+  // `/compaction model=400k` sets the level for the current model.
+  const modelAssigned = value.match(/^model=(.+)$/)
+  if (modelAssigned) {
+    const tokens = parseTokenAmount(modelAssigned[1])
+    return tokens !== null
+      ? { kind: "model-level", tokens }
+      : { kind: "invalid-level", value: modelAssigned[1]! }
+  }
 
   // `/compaction level=400k` (also set= / trigger= / threshold=).
   const assigned = value.match(/^(?:level|set|trigger|threshold)=(.+)$/)
@@ -127,6 +140,18 @@ export function parseCommandAction(text: string): CompactionAction {
     case "clear-level":
     case "unset-level":
       return { kind: "clear-level" }
+    case "clear-model-level":
+    case "model-clear":
+      return { kind: "clear-model-level" }
+    case "model": {
+      const second = parts[1] ?? ""
+      if (!second) return { kind: "status" }
+      if (CLEAR_LEVEL_WORDS.has(second.toLowerCase())) return { kind: "clear-model-level" }
+      const tokens = parseTokenAmount(second)
+      return tokens !== null
+        ? { kind: "model-level", tokens }
+        : { kind: "invalid-level", value: second }
+    }
     case "level":
     case "set":
     case "trigger":
@@ -175,6 +200,8 @@ function sourceLabel(source: EffectiveThreshold["source"]): string {
       return "triggerTokens"
     case "session":
       return "session level"
+    case "modelLevel":
+      return "model level"
     case "fallback":
       return "fallback window (model did not report one)"
   }
@@ -197,7 +224,9 @@ function helpText(): string {
     `/${COMMAND_NAME} 400k       compact this session at 400k tokens`,
     `/${COMMAND_NAME} level 400k same (400000, 1.5m also work)`,
     `/${COMMAND_NAME} level clear remove only the session level`,
-    `/${COMMAND_NAME} reset      use the global default`,
+    `/${COMMAND_NAME} model 400k compact every session on this model at 400k`,
+    `/${COMMAND_NAME} model clear remove the model level`,
+    `/${COMMAND_NAME} reset      clear session level and this model's level`,
     `/${COMMAND_NAME} reload     reread the config file`,
   ].join("\n")
 }
@@ -211,6 +240,7 @@ export async function createCompaction(
 
   const states = new Map<string, SessionState>()
   const overrides = new Map<string, SessionOverride | null>()
+  const modelLevels = new Map<string, number | null>()
   const sessionModels = new Map<string, ModelRef>()
   const active = new Set<string>()
 
@@ -324,6 +354,50 @@ export async function createCompaction(
     await setOverride(sessionID, existing.enabled, null)
   }
 
+  function modelKey(ref: ModelRef): string {
+    return `${ref.providerID}/${ref.id}`
+  }
+
+  function modelStorageKey(ref: ModelRef): string {
+    return `${MODEL_STORAGE_PREFIX}${modelKey(ref)}`
+  }
+
+  /**
+   * The level set for one model (provider/id), shared by every session on
+   * that model. Persisted in plugin storage, so it survives restarts and is
+   * deliberately not removed when a session is deleted.
+   */
+  async function modelLevelFor(ref: ModelRef | undefined): Promise<number | null> {
+    if (!ref) return null
+    const key = modelKey(ref)
+    if (modelLevels.has(key)) return modelLevels.get(key) ?? null
+    try {
+      const raw = await ctx.storage.get(modelStorageKey(ref))
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        const triggerTokens = parseTokenAmount((raw as { triggerTokens?: unknown }).triggerTokens)
+        modelLevels.set(key, triggerTokens)
+        return triggerTokens
+      }
+    } catch (error) {
+      logError(`Could not read the Compaction model level for ${key}:`, error)
+    }
+    modelLevels.set(key, null)
+    return null
+  }
+
+  async function setModelLevel(ref: ModelRef, tokens: number): Promise<void> {
+    await ctx.storage.set(modelStorageKey(ref), {
+      triggerTokens: tokens,
+      updatedAt: Date.now(),
+    })
+    modelLevels.set(modelKey(ref), tokens)
+  }
+
+  async function clearModelLevel(ref: ModelRef): Promise<void> {
+    await ctx.storage.remove(modelStorageKey(ref))
+    modelLevels.set(modelKey(ref), null)
+  }
+
   async function isEnabled(
     sessionID: string,
     config: CompactionConfig,
@@ -339,14 +413,16 @@ export async function createCompaction(
     const modelRef = measurement?.anchorModel ?? expected
     const model = await modelFor(modelRef)
     const sessionTriggerTokens = (await overrideFor(sessionID))?.triggerTokens ?? null
+    const modelTriggerTokens = await modelLevelFor(modelRef)
     return {
       messages,
       measurement,
       modelRef,
       model,
-      threshold: thresholdFor(config, model?.limit, sessionTriggerTokens),
+      threshold: thresholdFor(config, model?.limit, sessionTriggerTokens, modelTriggerTokens),
       compaction: compactionState(messages),
       sessionTriggerTokens,
+      modelTriggerTokens,
     }
   }
 
@@ -447,6 +523,19 @@ export async function createCompaction(
       )
     }
 
+    const modelLevel = inspection.modelTriggerTokens
+    if (modelLevel !== null) {
+      const capped =
+        source === "modelLevel" && threshold !== modelLevel
+          ? " (capped to the model's reported limit)"
+          : ""
+      const shadowed = sessionLevel !== null ? " — overridden by the session level" : ""
+      const forModel = inspection.modelRef ? ` for ${modelKey(inspection.modelRef)}` : ""
+      lines.push(
+        `Model level: ${formatTokenAmount(modelLevel)} (${formatTokens(modelLevel)} tokens)${forModel}${capped}${shadowed}`,
+      )
+    }
+
     if (inspection.measurement) {
       const m = inspection.measurement
       lines.push(
@@ -476,7 +565,9 @@ export async function createCompaction(
     } else {
       lines.push(`Config: ${path}`)
     }
-    lines.push(`Commands: /${COMMAND_NAME} on|off|toggle|400k|level clear|reset|reload`)
+    lines.push(
+      `Commands: /${COMMAND_NAME} on|off|toggle|400k|level clear|model 400k|model clear|reset|reload`,
+    )
     return lines.join("\n")
   }
 
@@ -536,9 +627,45 @@ export async function createCompaction(
       case "clear-level":
         await clearLevel(sessionID)
         break
-      case "reset":
-        await clearOverride(sessionID)
+      case "model-level": {
+        const before = await inspect(sessionID, config)
+        if (!before.modelRef) {
+          return {
+            text:
+              "Cannot set a model level: the current model is unknown for this session yet. " +
+              "Send a message or switch model, then try again.",
+            variant: "error",
+          }
+        }
+        await setModelLevel(before.modelRef, action.tokens)
+        // Like a session level, this also turns the session it was set
+        // from ON; other sessions keep their own on/off choice.
+        const existing = await overrideFor(sessionID)
+        await setOverride(sessionID, true, existing?.triggerTokens ?? null)
         break
+      }
+      case "clear-model-level": {
+        const before = await inspect(sessionID, config)
+        if (!before.modelRef) {
+          return {
+            text:
+              "Cannot clear the model level: the current model is unknown for this session yet. " +
+              "Send a message or switch model, then try again.",
+            variant: "error",
+          }
+        }
+        await clearModelLevel(before.modelRef)
+        break
+      }
+      case "reset": {
+        // Reset clears this session's override and the current model's
+        // level (when the model is known), per the session > model >
+        // default precedence. Use `model clear` to remove only the latter.
+        const before = await inspect(sessionID, config)
+        await clearOverride(sessionID)
+        if (before.modelRef) await clearModelLevel(before.modelRef)
+        break
+      }
       case "reload":
         ;({ config, path } = await store.get(true))
         break
@@ -572,13 +699,17 @@ export async function createCompaction(
           | "help"
           | "level"
           | "clear-level"
+          | "model-level"
+          | "clear-model-level"
         level?: string | number
       }
-      if (action === "level") {
+      if (action === "level" || action === "model-level") {
         const tokens = parseTokenAmount(level)
         const levelAction: CompactionAction =
           tokens !== null
-            ? { kind: "level", tokens }
+            ? action === "level"
+              ? { kind: "level", tokens }
+              : { kind: "model-level", tokens }
             : { kind: "invalid-level", value: String(level ?? "") }
         return { text: (await runAction(sessionID, levelAction)).text }
       }
@@ -602,7 +733,7 @@ export async function createCompaction(
     editor.add({
       name: COMMAND_NAME,
       description:
-        "Control early automatic compaction (on|off|status|toggle|400k|level clear|reset)",
+        "Control early automatic compaction (on|off|status|toggle|400k|level clear|model 400k|model clear|reset)",
       execute: async (input) => {
         const action = parseCommandAction(input.prompt.text)
         const feedback = await runAction(input.sessionID, action)

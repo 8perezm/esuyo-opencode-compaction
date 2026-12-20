@@ -331,3 +331,198 @@ test("a session level persists across a restart and overrides the global trigger
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test("a model level applies to every session on that model and survives a restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "compaction-"))
+  const configPath = join(directory, "esuyo-opencode-compaction.json")
+  // No global trigger: with a 10,000-token model window the default trigger
+  // is 8,500, far above the 100-token measured context used below. Only a
+  // low model/session level can make anything compact in this test.
+  await writeFile(configPath, JSON.stringify({ debounceMs: 0, enabled: true }))
+
+  const modelA = { providerID: "test", id: "model-a" }
+  const modelB = { providerID: "test", id: "model-b" }
+  const messagesFor = (model: typeof modelA) => [
+    { type: "user", id: "msg_u", time: { created: 1 }, text: "hello" },
+    {
+      type: "assistant",
+      id: "msg_a",
+      time: { created: 2 },
+      agent: "build",
+      model,
+      content: [{ type: "text", text: "hi" }],
+      tokens: {
+        input: 80,
+        output: 10,
+        reasoning: 10,
+        cache: { read: 0, write: 0 },
+      },
+    },
+  ]
+  const sessionsData: Record<string, { model: typeof modelA; messages: unknown[] }> = {
+    ses_a: { model: modelA, messages: messagesFor(modelA) },
+    ses_b: { model: modelA, messages: messagesFor(modelA) },
+    ses_c: { model: modelB, messages: messagesFor(modelB) },
+  }
+
+  const stored = new Map<string, unknown>()
+  let compactCalls = 0
+  let resolveCompaction: (() => void) | undefined
+  const compacted = new Promise<void>((resolve) => {
+    resolveCompaction = resolve
+  })
+
+  function harness() {
+    const events = new EventQueue()
+    const rpcHandlers: Record<string, (input: unknown) => Promise<unknown>> = {}
+    const ctx = {
+      location: { directory },
+      options: {},
+      app: { version: "test" },
+      model: {
+        list: async () => ({
+          location: { directory },
+          data: [
+            { ...modelA, limit: { context: 10_000, output: 1_000 } },
+            { ...modelB, limit: { context: 10_000, output: 1_000 } },
+          ],
+        }),
+      },
+      session: {
+        get: async ({ sessionID }: { sessionID: string }) => ({
+          model: sessionsData[sessionID]!.model,
+        }),
+        context: async ({ sessionID }: { sessionID: string }) =>
+          sessionsData[sessionID]!.messages,
+        compact: async () => {
+          compactCalls++
+          resolveCompaction?.()
+          return {}
+        },
+      },
+      storage: {
+        get: async (key: string) => stored.get(key),
+        set: async (key: string, value: unknown) => {
+          stored.set(key, value)
+        },
+        remove: async (key: string) => {
+          stored.delete(key)
+        },
+        scan: async () => ({ entries: [] }),
+      },
+      event: {
+        subscribe: () => events,
+      },
+      command: {
+        transform: async (callback: (editor: { add: (value: unknown) => void }) => void) => {
+          callback({ add: () => {} })
+          return { dispose: async () => {} }
+        },
+      },
+      rpc: {
+        register: async (
+          _definition: unknown,
+          handlers: Record<string, (input: unknown) => Promise<unknown>>,
+        ) => {
+          Object.assign(rpcHandlers, handlers)
+          return {
+            events: { emit: async () => {} },
+            dispose: async () => {},
+          }
+        },
+      },
+    } as unknown as Plugin.Context
+    return { ctx, events, rpcHandlers }
+  }
+
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+  const configure = async (
+    handlers: Record<string, (input: unknown) => Promise<unknown>>,
+    input: Record<string, unknown>,
+  ) => (await handlers.configure!(input)) as { text: string }
+  const statusOf = async (
+    handlers: Record<string, (input: unknown) => Promise<unknown>>,
+    sessionID: string,
+  ) => (await handlers.status!({ sessionID })) as { text: string }
+
+  let first: Awaited<ReturnType<typeof createCompaction>> | undefined
+  let second: Awaited<ReturnType<typeof createCompaction>> | undefined
+
+  try {
+    const one = harness()
+    first = await createCompaction(one.ctx, { configPath })
+
+    // Set a 50-token level for model-a from ses_a. It enables ses_a, is
+    // written to storage under the model key, and shows in status.
+    const set = await configure(one.rpcHandlers, {
+      sessionID: "ses_a",
+      action: "model-level",
+      level: "50",
+    })
+    assert.match(set.text, /Model level: 50 \(50 tokens\) for test\/model-a/)
+    assert.match(set.text, /ON \(session override\)/, "setting a model level enables this session")
+    assert.equal(
+      (stored.get("model/test/model-a") as { triggerTokens?: number }).triggerTokens,
+      50,
+      "the model level is written to plugin storage",
+    )
+
+    // It does not leak to a different model.
+    const otherModel = await statusOf(one.rpcHandlers, "ses_c")
+    assert.doesNotMatch(otherModel.text, /Model level:/)
+
+    // A different session on the same model compacts at the model level,
+    // even though the global default (8,500) is nowhere near reached.
+    one.events.push({ type: "session.step.ended", data: { sessionID: "ses_b" } })
+    await withTimeout(compacted)
+    assert.equal(compactCalls, 1, "the model level applies across sessions")
+
+    // A session level on ses_a overrides the model level for that session.
+    await configure(one.rpcHandlers, { sessionID: "ses_a", action: "level", level: "400" })
+    const precedence = await statusOf(one.rpcHandlers, "ses_a")
+    assert.match(precedence.text, /Session level: 400 \(400 tokens\)/)
+    assert.match(precedence.text, /Model level: 50 \(50 tokens\) for test\/model-a/)
+    assert.match(precedence.text, /overridden by the session level/)
+    one.events.push({ type: "session.step.ended", data: { sessionID: "ses_a" } })
+    await wait(50)
+    assert.equal(compactCalls, 1, "the session level beats the model level")
+
+    await first.dispose()
+    first = undefined
+
+    // After a restart (fresh instance, same storage) both levels are back.
+    const two = harness()
+    second = await createCompaction(two.ctx, { configPath })
+    const restored = await statusOf(two.rpcHandlers, "ses_b")
+    assert.match(restored.text, /Model level: 50 \(50 tokens\) for test\/model-a/)
+    const restoredA = await statusOf(two.rpcHandlers, "ses_a")
+    assert.match(restoredA.text, /Session level: 400/)
+
+    // reset clears the session override AND the current model's level.
+    const reset = await configure(two.rpcHandlers, { sessionID: "ses_a", action: "reset" })
+    assert.doesNotMatch(reset.text, /Session level:/)
+    assert.doesNotMatch(reset.text, /Model level:/)
+    assert.equal(stored.has("session/ses_a"), false, "reset removes the session entry")
+    assert.equal(stored.has("model/test/model-a"), false, "reset removes the model entry")
+
+    // model clear removes only the model level, keeping the on/off choice
+    // that setting it created on ses_b.
+    await configure(two.rpcHandlers, {
+      sessionID: "ses_b",
+      action: "model-level",
+      level: "50",
+    })
+    const cleared = await configure(two.rpcHandlers, {
+      sessionID: "ses_b",
+      action: "clear-model-level",
+    })
+    assert.doesNotMatch(cleared.text, /Model level:/)
+    assert.match(cleared.text, /ON \(session override\)/)
+    assert.equal(stored.has("model/test/model-a"), false)
+    assert.equal(compactCalls, 1)
+  } finally {
+    await first?.dispose()
+    await second?.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
