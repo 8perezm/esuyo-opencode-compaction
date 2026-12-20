@@ -2,8 +2,10 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   DEFAULT_CONFIG,
+  formatTokenAmount,
   normalizeConfig,
   parseJsonc,
+  parseTokenAmount,
   thresholdFor,
 } from "../src/config.js"
 
@@ -104,4 +106,74 @@ test("JSONC comments and trailing commas are accepted", () => {
 test("comment markers inside strings are preserved", () => {
   const parsed = parseJsonc(`{"path": "C:/a//b/*c*/"}`)
   assert.deepEqual(parsed, { path: "C:/a//b/*c*/" })
+})
+
+test("human-readable token amounts are parsed", () => {
+  assert.equal(parseTokenAmount("400k"), 400_000)
+  assert.equal(parseTokenAmount("400K"), 400_000)
+  assert.equal(parseTokenAmount("1.5m"), 1_500_000)
+  assert.equal(parseTokenAmount("1M"), 1_000_000)
+  assert.equal(parseTokenAmount("256k"), 256_000)
+  assert.equal(parseTokenAmount("400000"), 400_000)
+  assert.equal(parseTokenAmount("400,000"), 400_000)
+  assert.equal(parseTokenAmount(" 400k "), 400_000)
+  assert.equal(parseTokenAmount(400_000), 400_000)
+  assert.equal(parseTokenAmount("400k tokens"), 400_000)
+})
+
+test("unusable token amounts are rejected", () => {
+  assert.equal(parseTokenAmount("bogus"), null)
+  assert.equal(parseTokenAmount("400x"), null)
+  assert.equal(parseTokenAmount(""), null)
+  assert.equal(parseTokenAmount(0), null)
+  assert.equal(parseTokenAmount(-5), null)
+  assert.equal(parseTokenAmount(null), null)
+  assert.equal(parseTokenAmount(undefined), null)
+})
+
+test("token amounts format back to the short form", () => {
+  assert.equal(formatTokenAmount(400_000), "400k")
+  assert.equal(formatTokenAmount(1_500_000), "1.5m")
+  assert.equal(formatTokenAmount(217_600), "217.6k")
+  assert.equal(formatTokenAmount(1_000_000), "1m")
+  assert.equal(formatTokenAmount(999), "999")
+})
+
+test("human-readable strings work in the config file too", () => {
+  const config = normalizeConfig({
+    triggerTokens: "400k",
+    contextWindow: "1m",
+    reserveTokens: "40k",
+    fallbackContextWindow: "256k",
+  })
+  assert.equal(config.triggerTokens, 400_000)
+  assert.equal(config.contextWindow, 1_000_000)
+  assert.equal(config.reserveTokens, 40_000)
+  assert.equal(config.fallbackContextWindow, 256_000)
+})
+
+test("a session level is an exact trigger and beats the fixed 256k window", () => {
+  const result = thresholdFor(DEFAULT_CONFIG, { context: 1_000_000 }, 400_000)
+  assert.equal(result.threshold, 400_000)
+  assert.equal(result.window, 1_000_000)
+  assert.equal(result.source, "session")
+})
+
+test("a session level below the fixed window still wins", () => {
+  const result = thresholdFor(DEFAULT_CONFIG, { context: 1_000_000 }, 100_000)
+  assert.equal(result.threshold, 100_000)
+  assert.equal(result.source, "session")
+})
+
+test("a session level is capped only to the model's reported limit", () => {
+  const result = thresholdFor(DEFAULT_CONFIG, { context: 256_000 }, 400_000)
+  assert.equal(result.threshold, 256_000)
+  assert.equal(result.source, "session")
+})
+
+test("a session level with no reported model limit is not capped to the fallback", () => {
+  const result = thresholdFor(DEFAULT_CONFIG, undefined, 400_000)
+  assert.equal(result.threshold, 400_000)
+  assert.equal(result.window, 400_000)
+  assert.equal(result.source, "session")
 })

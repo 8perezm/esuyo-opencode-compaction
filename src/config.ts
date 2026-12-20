@@ -48,7 +48,49 @@ export interface EffectiveThreshold {
   readonly window: number
   readonly reserve: number
   readonly threshold: number
-  readonly source: "triggerTokens" | "contextWindow" | "model" | "fallback"
+  readonly source: "triggerTokens" | "contextWindow" | "model" | "fallback" | "session"
+}
+
+/**
+ * Parse a human-readable token amount: `400k`, `1.5m`, `400,000`, `400000`.
+ * `k` means 1,000 and `m` means 1,000,000, matching the 256k = 256,000
+ * convention used everywhere else in this plugin. Numbers are accepted too.
+ * Returns null for anything unusable.
+ */
+export function parseTokenAmount(value: unknown): number | null {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null
+    const rounded = Math.round(value)
+    return rounded > 0 ? rounded : null
+  }
+  if (typeof value !== "string") return null
+  const text = value
+    .trim()
+    .toLowerCase()
+    .replace(/[,_]/g, "")
+    .replace(/\s*(tokens?|tok)$/, "")
+    .trim()
+  const match = text.match(/^(\d+(?:\.\d+)?)\s*([kmb])?$/)
+  if (!match) return null
+  const amount = Number.parseFloat(match[1]!)
+  if (!Number.isFinite(amount) || amount <= 0) return null
+  const multiplier = match[2] === "m" ? 1_000_000 : match[2] === "b" ? 1_000_000_000 : match[2] === "k" ? 1_000 : 1
+  const rounded = Math.round(amount * multiplier)
+  return rounded > 0 ? rounded : null
+}
+
+/** Format a token count the short way: 400000 -> "400k", 1500000 -> "1.5m". */
+export function formatTokenAmount(value: number): string {
+  const rounded = Math.round(value)
+  const units = [
+    [1_000_000_000, "b"],
+    [1_000_000, "m"],
+    [1_000, "k"],
+  ] as const
+  for (const [divisor, suffix] of units) {
+    if (rounded >= divisor) return `${Number((rounded / divisor).toFixed(1))}${suffix}`
+  }
+  return rounded.toString()
 }
 
 /**
@@ -83,9 +125,9 @@ function percentage(value: unknown, fallback: number): number {
 }
 
 function positiveInteger(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) return null
-  const rounded = Math.round(value)
-  return rounded > 0 ? rounded : null
+  // Numbers and human-readable strings ("400k", "1.5m") both work in the
+  // config file, so triggerTokens: "400k" behaves like triggerTokens: 400000.
+  return parseTokenAmount(value)
 }
 
 function nonNegativeInteger(value: unknown, fallback: number): number {
@@ -229,6 +271,13 @@ function inputWindow(limit: ModelLimit | undefined): number {
  *
  * With the default config a 256k model triggers at 217,600 tokens
  * (256,000 - 15%). A model that reports no window uses the 256k fallback.
+ *
+ * A per-session level (`sessionTriggerTokens`, set with `/compaction 400k`)
+ * is an exact trigger for that one session. It is deliberately not capped
+ * to the fixed reference window — asking for 400k on a 1M model must compact
+ * at 400k, not at the 256k reference — but it is capped to the model's own
+ * reported limit when the model reports one, because a level above the real
+ * limit could never fire in time.
  */
 export function thresholdFor(
   config: Pick<
@@ -240,6 +289,7 @@ export function thresholdFor(
     | "fallbackContextWindow"
   >,
   limit?: ModelLimit,
+  sessionTriggerTokens?: number | null,
 ): EffectiveThreshold {
   const reported = inputWindow(limit)
   const window =
@@ -250,6 +300,22 @@ export function thresholdFor(
       : reported > 0
         ? "model"
         : "fallback"
+
+  const sessionLevel =
+    sessionTriggerTokens != null && Number.isFinite(sessionTriggerTokens) && sessionTriggerTokens > 0
+      ? Math.round(sessionTriggerTokens)
+      : null
+  if (sessionLevel !== null) {
+    const threshold =
+      reported > 0 ? Math.max(1, Math.min(sessionLevel, reported)) : sessionLevel
+    const effectiveWindow = reported > 0 ? reported : Math.max(window, threshold)
+    return {
+      window: effectiveWindow,
+      reserve: Math.max(0, effectiveWindow - threshold),
+      threshold,
+      source: "session",
+    }
+  }
 
   if (config.triggerTokens !== null) {
     const threshold = Math.max(1, Math.min(config.triggerTokens, window))

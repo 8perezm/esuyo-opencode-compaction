@@ -2,6 +2,8 @@ import { Plugin } from "@opencode/plugin"
 import type { ModelRef, SessionMessageInfo } from "@opencode/client"
 import {
   ConfigStore,
+  formatTokenAmount,
+  parseTokenAmount,
   thresholdFor,
   type EffectiveThreshold,
   type CompactionConfig,
@@ -26,9 +28,11 @@ type ModelInfo = Awaited<ReturnType<Plugin.Context["model"]["list"]>>["data"][nu
 
 interface SessionOverride {
   readonly enabled: boolean
+  /** Exact per-session trigger in tokens, or null to use the global config. */
+  readonly triggerTokens: number | null
   readonly updatedAt: number
   // Allows the value to be stored directly as plugin JSON.
-  readonly [key: string]: boolean | number
+  readonly [key: string]: boolean | number | null
 }
 
 interface SessionState {
@@ -46,6 +50,7 @@ interface Inspection {
   readonly model: ModelInfo | undefined
   readonly threshold: EffectiveThreshold
   readonly compaction: CompactionState
+  readonly sessionTriggerTokens: number | null
 }
 
 export interface Compaction {
@@ -64,11 +69,37 @@ interface Feedback {
 }
 
 export type CompactionAction =
-  | { readonly kind: "status" | "on" | "off" | "toggle" | "reset" | "reload" | "help" }
+  | {
+      readonly kind:
+        | "status"
+        | "on"
+        | "off"
+        | "toggle"
+        | "reset"
+        | "reload"
+        | "help"
+        | "clear-level"
+    }
+  | { readonly kind: "level"; readonly tokens: number }
+  | { readonly kind: "invalid-level"; readonly value: string }
   | { readonly kind: "unknown"; readonly value: string }
 
+const CLEAR_LEVEL_WORDS = new Set(["off", "clear", "reset", "default", "none", "unset"])
+
 export function parseCommandAction(text: string): CompactionAction {
-  const value = text.trim().split(/\s+/)[0]?.toLowerCase() ?? ""
+  const parts = text.trim().split(/\s+/).filter(Boolean)
+  const firstRaw = parts[0] ?? ""
+  const value = firstRaw.toLowerCase()
+
+  // `/compaction level=400k` (also set= / trigger= / threshold=).
+  const assigned = value.match(/^(?:level|set|trigger|threshold)=(.+)$/)
+  if (assigned) {
+    const tokens = parseTokenAmount(assigned[1])
+    return tokens !== null
+      ? { kind: "level", tokens }
+      : { kind: "invalid-level", value: assigned[1]! }
+  }
+
   switch (value) {
     case "":
     case "status":
@@ -93,8 +124,28 @@ export function parseCommandAction(text: string): CompactionAction {
     case "help":
     case "?":
       return { kind: "help" }
-    default:
+    case "clear-level":
+    case "unset-level":
+      return { kind: "clear-level" }
+    case "level":
+    case "set":
+    case "trigger":
+    case "threshold": {
+      const second = parts[1] ?? ""
+      if (!second) return { kind: "status" }
+      if (CLEAR_LEVEL_WORDS.has(second.toLowerCase())) return { kind: "clear-level" }
+      const tokens = parseTokenAmount(second)
+      return tokens !== null
+        ? { kind: "level", tokens }
+        : { kind: "invalid-level", value: second }
+    }
+    default: {
+      // Bare level: `/compaction 400k`, `/compaction 1.5m`, `/compaction 400000`.
+      const tokens = parseTokenAmount(firstRaw)
+      if (tokens !== null) return { kind: "level", tokens }
+      if (/^\d/.test(firstRaw)) return { kind: "invalid-level", value: firstRaw }
       return { kind: "unknown", value }
+    }
   }
 }
 
@@ -122,6 +173,8 @@ function sourceLabel(source: EffectiveThreshold["source"]): string {
       return "fixed window"
     case "triggerTokens":
       return "triggerTokens"
+    case "session":
+      return "session level"
     case "fallback":
       return "fallback window (model did not report one)"
   }
@@ -141,6 +194,9 @@ function helpText(): string {
     `/${COMMAND_NAME} on         enable for this session`,
     `/${COMMAND_NAME} off        disable for this session`,
     `/${COMMAND_NAME} toggle     switch this session`,
+    `/${COMMAND_NAME} 400k       compact this session at 400k tokens`,
+    `/${COMMAND_NAME} level 400k same (400000, 1.5m also work)`,
+    `/${COMMAND_NAME} level clear remove only the session level`,
     `/${COMMAND_NAME} reset      use the global default`,
     `/${COMMAND_NAME} reload     reread the config file`,
   ].join("\n")
@@ -220,19 +276,20 @@ export async function createCompaction(
     if (overrides.has(sessionID)) return overrides.get(sessionID) ?? undefined
     try {
       const raw = await ctx.storage.get(storageKey(sessionID))
-      if (
-        raw &&
-        typeof raw === "object" &&
-        !Array.isArray(raw) &&
-        typeof (raw as { enabled?: unknown }).enabled === "boolean"
-      ) {
-        const value = raw as { enabled: boolean; updatedAt?: number }
-        const override = {
-          enabled: value.enabled,
-          updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : 0,
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        const value = raw as { enabled?: unknown; triggerTokens?: unknown; updatedAt?: number }
+        const triggerTokens = parseTokenAmount(value.triggerTokens)
+        // Stored values from before session levels existed have no
+        // triggerTokens; a level without an enabled flag implies ON.
+        if (typeof value.enabled === "boolean" || triggerTokens !== null) {
+          const override: SessionOverride = {
+            enabled: typeof value.enabled === "boolean" ? value.enabled : true,
+            triggerTokens,
+            updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : 0,
+          }
+          overrides.set(sessionID, override)
+          return override
         }
-        overrides.set(sessionID, override)
-        return override
       }
     } catch (error) {
       logError(`Could not read the Compaction state for ${sessionID}:`, error)
@@ -241,15 +298,30 @@ export async function createCompaction(
     return undefined
   }
 
-  async function setOverride(sessionID: string, enabled: boolean): Promise<void> {
-    const value: SessionOverride = { enabled, updatedAt: Date.now() }
-    await ctx.storage.set(storageKey(sessionID), value)
+  async function setOverride(
+    sessionID: string,
+    enabled: boolean,
+    triggerTokens: number | null,
+  ): Promise<void> {
+    const value: SessionOverride = { enabled, triggerTokens, updatedAt: Date.now() }
+    // Persist through plugin storage, so the level and on/off survive a
+    // server restart. Omit a null level so cleared levels stay cleared.
+    const stored: Record<string, boolean | number> = { enabled, updatedAt: value.updatedAt }
+    if (triggerTokens !== null) stored.triggerTokens = triggerTokens
+    await ctx.storage.set(storageKey(sessionID), stored)
     overrides.set(sessionID, value)
   }
 
   async function clearOverride(sessionID: string): Promise<void> {
     await ctx.storage.remove(storageKey(sessionID))
     overrides.set(sessionID, null)
+  }
+
+  /** Remove only the session level, keeping the session's on/off choice. */
+  async function clearLevel(sessionID: string): Promise<void> {
+    const existing = await overrideFor(sessionID)
+    if (!existing) return
+    await setOverride(sessionID, existing.enabled, null)
   }
 
   async function isEnabled(
@@ -266,13 +338,15 @@ export async function createCompaction(
     const measurement = measureContext(messages, expected)
     const modelRef = measurement?.anchorModel ?? expected
     const model = await modelFor(modelRef)
+    const sessionTriggerTokens = (await overrideFor(sessionID))?.triggerTokens ?? null
     return {
       messages,
       measurement,
       modelRef,
       model,
-      threshold: thresholdFor(config, model?.limit),
+      threshold: thresholdFor(config, model?.limit, sessionTriggerTokens),
       compaction: compactionState(messages),
+      sessionTriggerTokens,
     }
   }
 
@@ -363,6 +437,16 @@ export async function createCompaction(
         `(${formatPercent((threshold / window) * 100)} full, reserve ${formatTokens(reserve)}; ${sourceLabel(source)})`,
     ]
 
+    const sessionLevel = override?.triggerTokens ?? inspection.sessionTriggerTokens
+    if (sessionLevel !== null) {
+      const capped =
+        threshold !== sessionLevel ? " (capped to the model's reported limit)" : ""
+      lines.push(
+        `Session level: ${formatTokenAmount(sessionLevel)} (${formatTokens(sessionLevel)} tokens)${capped}` +
+          (enabled ? "" : " — kept while compaction is OFF"),
+      )
+    }
+
     if (inspection.measurement) {
       const m = inspection.measurement
       lines.push(
@@ -392,7 +476,7 @@ export async function createCompaction(
     } else {
       lines.push(`Config: ${path}`)
     }
-    lines.push(`Commands: /${COMMAND_NAME} on|off|toggle|reset|reload`)
+    lines.push(`Commands: /${COMMAND_NAME} on|off|toggle|400k|level clear|reset|reload`)
     return lines.join("\n")
   }
 
@@ -416,20 +500,42 @@ export async function createCompaction(
       }
     }
 
+    if (action.kind === "invalid-level") {
+      return {
+        text:
+          `Invalid compaction level "${action.value}". ` +
+          `Use a token amount like 400k, 1.5m, or 400000.\n\n${helpText()}`,
+        variant: "error",
+      }
+    }
+
     let { config, path } = await store.get()
 
     switch (action.kind) {
-      case "on":
-        await setOverride(sessionID, true)
-        break
-      case "off":
-        await setOverride(sessionID, false)
-        break
-      case "toggle": {
-        const current = await isEnabled(sessionID, config)
-        await setOverride(sessionID, !current.enabled)
+      case "on": {
+        const existing = await overrideFor(sessionID)
+        await setOverride(sessionID, true, existing?.triggerTokens ?? null)
         break
       }
+      case "off": {
+        const existing = await overrideFor(sessionID)
+        await setOverride(sessionID, false, existing?.triggerTokens ?? null)
+        break
+      }
+      case "toggle": {
+        const current = await isEnabled(sessionID, config)
+        await setOverride(sessionID, !current.enabled, current.override?.triggerTokens ?? null)
+        break
+      }
+      case "level":
+        // Setting a level asks for compaction at that size, so it also
+        // turns this session ON. The level is stored with the session and
+        // survives a server restart until reset / level clear.
+        await setOverride(sessionID, true, action.tokens)
+        break
+      case "clear-level":
+        await clearLevel(sessionID)
+        break
       case "reset":
         await clearOverride(sessionID)
         break
@@ -454,9 +560,27 @@ export async function createCompaction(
       return { text: (await statusFeedback(sessionID)).text }
     },
     configure: async (input) => {
-      const { sessionID, action } = input as {
+      const { sessionID, action, level } = input as {
         sessionID: string
-        action: "status" | "on" | "off" | "toggle" | "reset" | "reload" | "help"
+        action:
+          | "status"
+          | "on"
+          | "off"
+          | "toggle"
+          | "reset"
+          | "reload"
+          | "help"
+          | "level"
+          | "clear-level"
+        level?: string | number
+      }
+      if (action === "level") {
+        const tokens = parseTokenAmount(level)
+        const levelAction: CompactionAction =
+          tokens !== null
+            ? { kind: "level", tokens }
+            : { kind: "invalid-level", value: String(level ?? "") }
+        return { text: (await runAction(sessionID, levelAction)).text }
       }
       return { text: (await runAction(sessionID, { kind: action })).text }
     },
@@ -477,7 +601,8 @@ export async function createCompaction(
   const command = await ctx.command.transform((editor) => {
     editor.add({
       name: COMMAND_NAME,
-      description: "Control early automatic compaction (on|off|status|toggle|reset)",
+      description:
+        "Control early automatic compaction (on|off|status|toggle|400k|level clear|reset)",
       execute: async (input) => {
         const action = parseCommandAction(input.prompt.text)
         const feedback = await runAction(input.sessionID, action)

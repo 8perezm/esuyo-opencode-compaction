@@ -22,3 +22,33 @@ test("extra arguments are ignored", () => {
 test("an unknown action is reported", () => {
   assert.deepEqual(parseCommandAction("explode"), { kind: "unknown", value: "explode" })
 })
+
+test("a bare human-readable amount sets the session level", () => {
+  assert.deepEqual(parseCommandAction("400k"), { kind: "level", tokens: 400_000 })
+  assert.deepEqual(parseCommandAction("1.5m"), { kind: "level", tokens: 1_500_000 })
+  assert.deepEqual(parseCommandAction("400000"), { kind: "level", tokens: 400_000 })
+  assert.deepEqual(parseCommandAction("400K"), { kind: "level", tokens: 400_000 })
+})
+
+test("level/set/trigger prefixes set the session level", () => {
+  assert.deepEqual(parseCommandAction("level 400k"), { kind: "level", tokens: 400_000 })
+  assert.deepEqual(parseCommandAction("LEVEL 1.5m"), { kind: "level", tokens: 1_500_000 })
+  assert.deepEqual(parseCommandAction("set 400k"), { kind: "level", tokens: 400_000 })
+  assert.deepEqual(parseCommandAction("trigger 400k"), { kind: "level", tokens: 400_000 })
+  assert.deepEqual(parseCommandAction("level=400k"), { kind: "level", tokens: 400_000 })
+})
+
+test("level with no amount shows status, and level clear removes only the level", () => {
+  assert.deepEqual(parseCommandAction("level"), { kind: "status" })
+  assert.deepEqual(parseCommandAction("level clear"), { kind: "clear-level" })
+  assert.deepEqual(parseCommandAction("level reset"), { kind: "clear-level" })
+  assert.deepEqual(parseCommandAction("clear-level"), { kind: "clear-level" })
+})
+
+test("a bad level amount is reported as invalid, not unknown", () => {
+  assert.deepEqual(parseCommandAction("level bogus"), {
+    kind: "invalid-level",
+    value: "bogus",
+  })
+  assert.deepEqual(parseCommandAction("400x"), { kind: "invalid-level", value: "400x" })
+})

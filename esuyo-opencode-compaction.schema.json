@@ -17,24 +17,24 @@
       "description": "Share of the model window kept free. 15 starts compaction at 85% full. Accepts a number or a string such as \"15%\"."
     },
     "reserveTokens": {
-      "type": ["number", "null"],
+      "type": ["number", "string", "null"],
       "default": null,
-      "description": "Absolute reserve in tokens. When set, overrides reservePercent."
+      "description": "Absolute reserve in tokens. When set, overrides reservePercent. Accepts a number or a human-readable string such as \"40k\" or \"1.5m\"."
     },
     "triggerTokens": {
-      "type": ["number", "null"],
+      "type": ["number", "string", "null"],
       "default": null,
-      "description": "Exact context size that triggers compaction. When set, overrides the window and reserve calculation."
+      "description": "Exact context size that triggers compaction. When set, overrides the window and reserve calculation. Accepts a number or a human-readable string such as \"400k\" or \"1.5m\". A per-session level set with /compaction 400k takes precedence over this."
     },
     "contextWindow": {
-      "type": ["number", "null"],
+      "type": ["number", "string", "null"],
       "default": 256000,
-      "description": "Fixed reference window used for every model. 256000 with a 15% reserve triggers at 217600 tokens. Set null to use each model's reported limit."
+      "description": "Fixed reference window used for every model. 256000 with a 15% reserve triggers at 217600 tokens. Set null to use each model's reported limit. Accepts a number or a human-readable string such as \"256k\"."
     },
     "fallbackContextWindow": {
-      "type": "number",
+      "type": ["number", "string"],
       "default": 256000,
-      "description": "Window used when the model does not report one. 256000 with a 15% reserve triggers at 217600 tokens."
+      "description": "Window used when the model does not report one. 256000 with a 15% reserve triggers at 217600 tokens. Accepts a number or a human-readable string such as \"256k\"."
     },
     "debounceMs": {
       "type": "number",

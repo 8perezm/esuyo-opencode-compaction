@@ -34,8 +34,21 @@ export const CompactionRpc = Rpc.define({
           sessionID,
           action: {
             type: "string",
-            enum: ["status", "on", "off", "toggle", "reset", "reload", "help"],
+            enum: [
+              "status",
+              "on",
+              "off",
+              "toggle",
+              "reset",
+              "reload",
+              "help",
+              "level",
+              "clear-level",
+            ],
           },
+          // Required in practice for action "level": a token amount such
+          // as "400k", "1.5m", or 400000.
+          level: { type: ["string", "number"] },
         },
         required: ["sessionID", "action"],
         additionalProperties: false,
